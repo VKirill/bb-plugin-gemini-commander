@@ -94,6 +94,7 @@ function GeminiCommanderPage() {
 
   const status = data?.status ?? null;
   const selfTest = data?.lastSelfTest ?? null;
+  const autoConnect = data?.lastAutoConnect ?? null;
 
   return (
     <div className="gc-page">
@@ -250,7 +251,28 @@ function GeminiCommanderPage() {
               Copy URL
             </Button>
           )}
-          <UrlLink href="https://gemini.google.com/customize/connectors">
+          <Button
+            size="sm"
+            disabled={busy !== null || !status?.running || !status?.publicUrl.startsWith("https://")}
+            onClick={() =>
+              runAction("autoconnect", async () => {
+                const report = await rpc.call("connectAccounts", {
+                  hostId: selectedHost || undefined,
+                  alwaysAllow: true,
+                });
+                await load(selectedHost || undefined);
+                if (report.ok) {
+                  const connectedCount = report.accounts.filter((a) => a.status === "connected" || a.status === "already_connected").length;
+                  toast.success(`Synced ${connectedCount}/${report.accounts.length} Google accounts`);
+                } else {
+                  toast.error(report.error || "Some Google accounts failed to connect");
+                }
+              })
+            }
+          >
+            {busy === "autoconnect" ? "Connecting accounts..." : "Auto-Connect All Accounts"}
+          </Button>
+          <UrlLink href="https://gemini.google.com/customize/connectors?hl=en">
             Open Gemini Connectors
           </UrlLink>
         </div>
@@ -281,9 +303,60 @@ function GeminiCommanderPage() {
           </Button>
         </div>
         <p className="gc-subtitle">
-          1) Open Gemini Connectors → Custom Apps → Add MCP URL above. 2) Enter owner_code on the approval screen once (30-day access token + non-rotating refresh + 1-click re-approval cookie). 3) Mention @AppName in any Gemini chat.
+          1) Click Auto-Connect All Accounts to automatically attach this MCP to every signed-in Google account in ego-browser (with Always allow). 2) Or open Gemini Connectors (?hl=en) → Custom → add URL above and approve with owner_code.
         </p>
       </div>
+
+      {autoConnect && (
+        <div className="gc-card">
+          <div className="gc-row" style={{ justifyContent: "space-between" }}>
+            <h2 className="gc-card-title">Connected Google Accounts ({autoConnect.accounts.length})</h2>
+            <span className={`gc-pill ${autoConnect.ok ? "gc-pill-ok" : "gc-pill-err"}`}>
+              {autoConnect.ok ? "Synced" : "Needs attention"}
+            </span>
+          </div>
+          {autoConnect.accounts.length === 0 ? (
+            <p className="gc-subtitle">{autoConnect.error || "No accounts scanned yet."}</p>
+          ) : (
+            <table className="gc-table">
+              <thead>
+                <tr>
+                  <th>Account</th>
+                  <th>Status</th>
+                  <th>App</th>
+                  <th>Permissions</th>
+                  <th>Details</th>
+                </tr>
+              </thead>
+              <tbody>
+                {autoConnect.accounts.map((a) => (
+                  <tr key={`${a.index}-${a.email}`}>
+                    <td>
+                      <strong>{a.email || `u/${a.index}`}</strong>
+                    </td>
+                    <td>
+                      <span
+                        className={`gc-pill ${
+                          a.status === "connected" || a.status === "already_connected"
+                            ? "gc-pill-ok"
+                            : a.status === "error"
+                              ? "gc-pill-err"
+                              : "gc-pill-stop"
+                        }`}
+                      >
+                        {a.status}
+                      </span>
+                    </td>
+                    <td>{a.appName ?? "—"}</td>
+                    <td>{a.alwaysAllowSet ? "Always allow" : "Default"}</td>
+                    <td className="gc-subtitle">{a.detail}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
 
       {selfTest && (
         <div className="gc-card">
@@ -372,6 +445,16 @@ function GeminiCommanderPage() {
                 onChange={(e) => setForm({ ...form, upstreamUrl: e.target.value })}
               />
             </div>
+            <div className="gc-field">
+              <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={form.autoSyncAccounts}
+                  onChange={(e) => setForm({ ...form, autoSyncAccounts: e.target.checked })}
+                />
+                Auto-sync all signed-in Google accounts (on start + every 6h via ego-browser)
+              </label>
+            </div>
           </div>
           <div className="gc-row">
             <Button
@@ -390,6 +473,7 @@ function GeminiCommanderPage() {
                     tunnelMode: form.tunnelMode,
                     upstreamUrl: form.upstreamUrl,
                     mcphubUrl: form.mcphubUrl,
+                    autoSyncAccounts: form.autoSyncAccounts,
                   });
                   setForm(saved);
                   toast.success("Configuration saved (restart gateway to apply)");

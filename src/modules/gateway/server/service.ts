@@ -1,6 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
   hostContract,
+  type ConnectAccountsReport,
   type HostGatewayStatus,
   type OAuthClientInfo,
   type SelfTestReport,
@@ -20,6 +21,7 @@ import {
 
 const CONFIG_KV_KEY = "gateway-config";
 const LAST_SELFTEST_PREFIX = "last-selftest:";
+const LAST_AUTOCONNECT_PREFIX = "last-autoconnect:";
 export const CHANGED_CHANNEL = "changed";
 
 export interface StoredGatewayConfig {
@@ -34,6 +36,7 @@ export interface StoredGatewayConfig {
   tunnelMode: "none" | "cloudflared" | "tailscale";
   upstreamUrl: string;
   mcphubUrl: string;
+  autoSyncAccounts: boolean;
 }
 
 const DEFAULT_STORED_CONFIG: StoredGatewayConfig = {
@@ -48,6 +51,7 @@ const DEFAULT_STORED_CONFIG: StoredGatewayConfig = {
   tunnelMode: "cloudflared",
   upstreamUrl: "",
   mcphubUrl: "http://10.8.0.1:12009/mcp/smart",
+  autoSyncAccounts: false,
 };
 
 export interface GatewayServiceDeps {
@@ -147,6 +151,9 @@ export function createGatewayService({ bb, getSecretKey }: GatewayServiceDeps) {
     const lastSelfTest = hostId
       ? (await bb.storage.kv.get<SelfTestReport>(`${LAST_SELFTEST_PREFIX}${hostId}`)) ?? null
       : null;
+    const lastAutoConnect = hostId
+      ? (await bb.storage.kv.get<ConnectAccountsReport>(`${LAST_AUTOCONNECT_PREFIX}${hostId}`)) ?? null
+      : null;
 
     return {
       hosts,
@@ -155,6 +162,7 @@ export function createGatewayService({ bb, getSecretKey }: GatewayServiceDeps) {
       status,
       clients,
       lastSelfTest,
+      lastAutoConnect,
       error,
     };
   }
@@ -167,7 +175,13 @@ export function createGatewayService({ bb, getSecretKey }: GatewayServiceDeps) {
     const input = buildGatewayInput(toConfigView(cfg, Boolean(secret)), secret);
     await hostClient.call("start", input, { hostId });
     bb.realtime.publish(CHANGED_CHANNEL, { reason: "start", hostId });
-    return getDashboard(hostId);
+    const dash = await getDashboard(hostId);
+    if (cfg.autoSyncAccounts && dash.status?.running && dash.status.publicUrl.startsWith("https://")) {
+      void connectAccounts({ hostId, alwaysAllow: true }).catch((err) => {
+        bb.log.warn(`Auto-connect on start failed: ${String(err)}`);
+      });
+    }
+    return dash;
   }
 
   async function stop(explicitHostId?: string): Promise<DashboardState> {
@@ -239,6 +253,38 @@ export function createGatewayService({ bb, getSecretKey }: GatewayServiceDeps) {
     return res;
   }
 
+  async function connectAccounts(opts?: {
+    hostId?: string;
+    alwaysAllow?: boolean;
+    maxAccounts?: number;
+    onlyEmails?: string[];
+  }): Promise<ConnectAccountsReport> {
+    const { hostId } = await resolveHostId(opts?.hostId);
+    if (!hostId) throw new Error("No target BB host selected");
+    const dash = await getDashboard(hostId);
+    if (!dash.status?.running) {
+      throw new Error("Gateway must be running before auto-connecting Google Gemini accounts.");
+    }
+    const mcpUrl = dash.status.publicUrl;
+    if (!mcpUrl.startsWith("https://")) {
+      throw new Error(`Public MCP URL must be https:// (got ${mcpUrl}). Enable Tailscale Funnel or reverse proxy first.`);
+    }
+    const report = await hostClient.call(
+      "connectAccounts",
+      {
+        mcpUrl,
+        confDir: dash.status.confDir,
+        alwaysAllow: opts?.alwaysAllow ?? true,
+        maxAccounts: opts?.maxAccounts ?? 10,
+        onlyEmails: opts?.onlyEmails,
+      },
+      { hostId },
+    );
+    await bb.storage.kv.set(`${LAST_AUTOCONNECT_PREFIX}${hostId}`, report);
+    bb.realtime.publish(CHANGED_CHANNEL, { reason: "connectAccounts", hostId });
+    return report;
+  }
+
   return {
     loadConfig,
     saveConfig,
@@ -251,5 +297,6 @@ export function createGatewayService({ bb, getSecretKey }: GatewayServiceDeps) {
     getOwnerCode,
     rotateOwnerCode,
     revokeClient,
+    connectAccounts,
   };
 }

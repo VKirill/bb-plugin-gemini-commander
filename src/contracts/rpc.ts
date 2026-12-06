@@ -1,6 +1,7 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
+  connectAccountsReportSchema,
   hostStatusSchema,
   oauthClientSchema,
   selfTestReportSchema,
@@ -26,6 +27,7 @@ export const pluginConfigViewSchema = z.object({
   upstreamUrl: z.string(),
   mcphubUrl: z.string(),
   hasMcphubApiKey: z.boolean(),
+  autoSyncAccounts: z.boolean().default(false),
 });
 export type PluginConfigView = z.infer<typeof pluginConfigViewSchema>;
 
@@ -36,6 +38,7 @@ export const dashboardStateSchema = z.object({
   status: hostStatusSchema.nullable(),
   clients: z.array(oauthClientSchema),
   lastSelfTest: selfTestReportSchema.nullable(),
+  lastAutoConnect: connectAccountsReportSchema.nullable().default(null),
   error: z.string().nullable(),
 });
 export type DashboardState = z.infer<typeof dashboardStateSchema>;
@@ -108,7 +111,19 @@ export const rpcContract = defineRpcContract({
       tunnelMode: z.enum(["none", "cloudflared", "tailscale"]).optional(),
       upstreamUrl: z.string().optional(),
       mcphubUrl: z.string().optional(),
+      autoSyncAccounts: z.boolean().optional(),
     }),
     output: pluginConfigViewSchema,
+  },
+  connectAccounts: {
+    input: z
+      .object({
+        hostId: z.string().optional(),
+        alwaysAllow: z.boolean().optional(),
+        maxAccounts: z.number().int().min(1).max(20).optional(),
+        onlyEmails: z.array(z.string()).optional(),
+      })
+      .optional(),
+    output: connectAccountsReportSchema,
   },
 });

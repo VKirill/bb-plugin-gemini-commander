@@ -35,6 +35,25 @@ export const selfTestReportSchema = z.object({
 });
 export type SelfTestReport = z.infer<typeof selfTestReportSchema>;
 
+export const accountConnectResultSchema = z.object({
+  index: z.number().int(),
+  email: z.string(),
+  status: z.enum(["connected", "already_connected", "skipped", "error"]),
+  appName: z.string().nullable(),
+  alwaysAllowSet: z.boolean(),
+  detail: z.string(),
+});
+export type AccountConnectResult = z.infer<typeof accountConnectResultSchema>;
+
+export const connectAccountsReportSchema = z.object({
+  ok: z.boolean(),
+  mcpUrl: z.string(),
+  checkedAt: z.string(),
+  error: z.string().optional(),
+  accounts: z.array(accountConnectResultSchema),
+});
+export type ConnectAccountsReport = z.infer<typeof connectAccountsReportSchema>;
+
 export const gatewayConfigInputSchema = z.object({
   listenHost: z.string().default("127.0.0.1"),
   listenPort: z.number().int().min(1024).max(65535).default(8025),
@@ -60,6 +79,7 @@ export const hostStatusSchema = z.object({
   cargoAvailable: z.boolean(),
   cloudflaredAvailable: z.boolean(),
   tailscaleAvailable: z.boolean(),
+  egoBrowserAvailable: z.boolean().default(false),
   running: z.boolean(),
   pid: z.number().nullable(),
   listenUrl: z.string(),
@@ -164,5 +184,16 @@ export const hostContract = defineRpcContract({
       removed: z.boolean(),
       clientId: z.string(),
     }),
+  },
+  connectAccounts: {
+    input: z.object({
+      mcpUrl: z.string().min(1),
+      confDir: z.string().optional(),
+      appName: z.string().optional(),
+      alwaysAllow: z.boolean().default(true),
+      maxAccounts: z.number().int().min(1).max(20).default(10),
+      onlyEmails: z.array(z.string()).optional(),
+    }),
+    output: connectAccountsReportSchema,
   },
 });

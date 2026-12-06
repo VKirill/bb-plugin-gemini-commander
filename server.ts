@@ -35,6 +35,19 @@ export default async function plugin(bb: BbPluginApi) {
     rotateOwnerCode: (input) => service.rotateOwnerCode(input?.hostId),
     revokeClient: (input) => service.revokeClient(input.clientId, input.hostId),
     saveConfig: (input) => service.saveConfig(input),
+    connectAccounts: (input) => service.connectAccounts(input),
+  });
+
+  bb.background.schedule("auto-sync-gemini-accounts", "0 */6 * * *", async () => {
+    const cfg = await service.loadConfig();
+    if (!cfg.autoSyncAccounts) return;
+    try {
+      const dash = await service.getDashboard();
+      if (!dash.status?.running || !dash.status.publicUrl.startsWith("https://")) return;
+      await service.connectAccounts({ alwaysAllow: true });
+    } catch (err) {
+      bb.log.warn(`Scheduled auto-sync-gemini-accounts failed: ${String(err)}`);
+    }
   });
 
   bb.cli.register(
@@ -229,6 +242,7 @@ export default async function plugin(bb: BbPluginApi) {
             "mcphub-url": { type: "string", description: "Optional MCPHub Smart Routing URL" },
             "upstream-url": { type: "string", description: "Optional upstream Streamable HTTP MCP URL to proxy" },
             "target-host": { type: "string", description: "Default BB host ID" },
+            "auto-sync": { type: "boolean", description: "Automatically sync MCP to all signed-in Google accounts via ego-browser on start and every 6h" },
           },
           async run(input) {
             const updated = await service.saveConfig({
@@ -240,8 +254,38 @@ export default async function plugin(bb: BbPluginApi) {
               mcphubUrl: input.options["mcphub-url"],
               upstreamUrl: input.options["upstream-url"],
               targetHostId: input.options["target-host"],
+              autoSyncAccounts: input.options["auto-sync"],
             });
             return { exitCode: 0, stdout: JSON.stringify(updated, null, 2) };
+          },
+        }),
+        "connect-accounts": cliCommand({
+          summary: "Automatically connect Gemini Commander MCP to all signed-in Google accounts in ego-browser",
+          options: {
+            host: { type: "string", description: "Target BB host ID" },
+            "always-allow": { type: "boolean", description: "Set all 27 tools to Always allow (default true)" },
+            emails: { type: "string", description: "Optional comma-separated email filter" },
+            json: { type: "boolean", description: "Emit machine-readable JSON" },
+          },
+          async run(input) {
+            const onlyEmails = input.options.emails
+              ? input.options.emails.split(",").map((s) => s.trim()).filter(Boolean)
+              : undefined;
+            const report = await service.connectAccounts({
+              hostId: input.options.host,
+              alwaysAllow: input.options["always-allow"] ?? true,
+              onlyEmails,
+            });
+            if (input.options.json) {
+              return { exitCode: report.ok ? 0 : 1, stdout: JSON.stringify(report, null, 2) };
+            }
+            if (report.error && report.accounts.length === 0) {
+              return { exitCode: 1, stderr: report.error };
+            }
+            const lines = report.accounts.map(
+              (a) => `[u/${a.index}] ${a.email || "(unknown)"}  ${a.status.toUpperCase()}  ${a.detail}`,
+            );
+            return { exitCode: report.ok ? 0 : 1, stdout: lines.join("\n") };
           },
         }),
       },
@@ -280,6 +324,24 @@ export default async function plugin(bb: BbPluginApi) {
     }),
     async execute(args) {
       const report = await service.selfTest(args.hostId);
+      return { content: [{ type: "text", text: JSON.stringify(report, null, 2) }] };
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "gemini_commander_connect_accounts",
+    description: "Automatically scan all signed-in Google accounts in ego-browser, connect Gemini Commander MCP via ?hl=en + OAuth 2.1, and set all tools to Always allow.",
+    parameters: z.object({
+      hostId: z.string().optional().describe("Optional BB host ID"),
+      alwaysAllow: z.boolean().optional().describe("Set all 27 actions to Always allow (default true)"),
+      onlyEmails: z.array(z.string()).optional().describe("Optional subset of Google emails to connect"),
+    }),
+    async execute(args) {
+      const report = await service.connectAccounts({
+        hostId: args.hostId,
+        alwaysAllow: args.alwaysAllow ?? true,
+        onlyEmails: args.onlyEmails,
+      });
       return { content: [{ type: "text", text: JSON.stringify(report, null, 2) }] };
     },
   });

@@ -6,11 +6,13 @@ import { promisify } from "node:util";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
 import {
   hostContract,
+  type ConnectAccountsReport,
   type GatewayConfigInput,
   type HostGatewayStatus,
   type OAuthClientInfo,
   type SelfTestReport,
 } from "./src/contracts/host.js";
+import { AUTO_CONNECT_ACCOUNTS_SCRIPT } from "./src/modules/gateway/host/auto-connect-script.js";
 import {
   DEFAULT_LISTEN_HOST,
   DEFAULT_LISTEN_PORT,
@@ -194,6 +196,7 @@ async function startTailscaleFunnel(listenPort: number): Promise<string> {
     [process.platform === "win32" ? "tailscale.exe" : "tailscale", "Tailscale"],
     ["/Applications/Tailscale.app/Contents/MacOS"],
   );
+  const egoBin = findExecutable([process.platform === "win32" ? "ego-browser.exe" : "ego-browser"]);
   if (!tsBin) {
     throw new Error("tailscale CLI was not found on PATH. Install Tailscale or switch tunnelMode.");
   }
@@ -301,6 +304,7 @@ async function readStatus(opts: {
     [process.platform === "win32" ? "tailscale.exe" : "tailscale", "Tailscale"],
     ["/Applications/Tailscale.app/Contents/MacOS"],
   );
+  const egoBin = findExecutable([process.platform === "win32" ? "ego-browser.exe" : "ego-browser"]);
 
   const baseLocal = `http://${listenHost}:${listenPort}`;
   const master = readMasterBearer(confDir);
@@ -342,6 +346,7 @@ async function readStatus(opts: {
     cargoAvailable: cargoBin !== null,
     cloudflaredAvailable: cfBin !== null,
     tailscaleAvailable: tsBin !== null,
+    egoBrowserAvailable: egoBin !== null,
     running,
     pid: serverProc?.pid ?? null,
     listenUrl: `${baseLocal}/mcp`,
@@ -628,6 +633,93 @@ export default experimental_defineHostEntry({
       );
       if (!resp?.ok) throw new Error("Revoke failed");
       return { ok: true, removed: resp.removed, clientId: resp.client_id };
+    },
+    connectAccounts: async (input): Promise<ConnectAccountsReport> => {
+      const egoBin = findExecutable([process.platform === "win32" ? "ego-browser.exe" : "ego-browser"]);
+      if (!egoBin) {
+        return {
+          ok: false,
+          mcpUrl: input.mcpUrl,
+          checkedAt: new Date().toISOString(),
+          error: "ego-browser was not found on PATH on this host.",
+          accounts: [],
+        };
+      }
+      const confDir = input.confDir || lastKnownConfig.confDir || defaultConfDir();
+      const jobCfg = {
+        mcpUrl: input.mcpUrl,
+        confDir,
+        appName: input.appName || "Bb Gemini Commander",
+        alwaysAllow: input.alwaysAllow ?? true,
+        maxAccounts: input.maxAccounts ?? 10,
+        onlyEmails: input.onlyEmails ?? [],
+      };
+      const scriptPayload = `globalThis.__GC_CONFIG__ = ${JSON.stringify(jobCfg)};\n${AUTO_CONNECT_ACCOUNTS_SCRIPT}`;
+
+      return await new Promise<ConnectAccountsReport>((resolve) => {
+        const proc = spawn(egoBin, ["nodejs"], {
+          env: { ...process.env, PATH: buildEnvPath() },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        const timer = setTimeout(() => {
+          try {
+            proc.kill("SIGTERM");
+          } catch {
+            // ignore
+          }
+          resolve({
+            ok: false,
+            mcpUrl: input.mcpUrl,
+            checkedAt: new Date().toISOString(),
+            error: "Timed out after 240s running ego-browser auto-connect.",
+            accounts: [],
+          });
+        }, 240_000);
+
+        proc.stdout?.on("data", (d: Buffer) => {
+          stdout += d.toString("utf8");
+        });
+        proc.stderr?.on("data", (d: Buffer) => {
+          stderr += d.toString("utf8");
+        });
+        proc.on("error", (err) => {
+          clearTimeout(timer);
+          resolve({
+            ok: false,
+            mcpUrl: input.mcpUrl,
+            checkedAt: new Date().toISOString(),
+            error: `Failed to spawn ego-browser: ${err.message}`,
+            accounts: [],
+          });
+        });
+        proc.on("close", () => {
+          clearTimeout(timer);
+          const lines = stdout
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter((l) => l.startsWith("{") && l.endsWith("}"));
+          const lastJson = lines[lines.length - 1];
+          if (lastJson) {
+            try {
+              const parsed = JSON.parse(lastJson) as ConnectAccountsReport;
+              resolve(parsed);
+              return;
+            } catch {
+              // fall through
+            }
+          }
+          resolve({
+            ok: false,
+            mcpUrl: input.mcpUrl,
+            checkedAt: new Date().toISOString(),
+            error: `Unexpected ego-browser output: ${(stderr || stdout).slice(-400)}`,
+            accounts: [],
+          });
+        });
+        proc.stdin?.end(scriptPayload, "utf8");
+      });
     },
   },
 });
