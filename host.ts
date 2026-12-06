@@ -696,7 +696,7 @@ export default experimental_defineHostEntry({
         });
         proc.on("close", () => {
           clearTimeout(timer);
-          const clean = stdout.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "");
+          const clean = `${stdout}\n${stderr}`.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "");
           const marker = "__GC_RESULT_JSON__";
           const markerIdx = clean.lastIndexOf(marker);
           if (markerIdx !== -1) {
