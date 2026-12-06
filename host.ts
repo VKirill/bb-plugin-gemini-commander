@@ -138,12 +138,12 @@ async function probeBinaryVersion(bin: string): Promise<string | null> {
   }
 }
 
-async function startCloudflaredTunnel(listenHost: string, listenPort: number): Promise<string> {
+async function startCloudflaredTunnel(listenHost: string, listenPort: number, confDir: string): Promise<string> {
   const cfBin = findExecutable([process.platform === "win32" ? "cloudflared.exe" : "cloudflared"]);
   if (!cfBin) {
     throw new Error("cloudflared was not found on PATH. Install cloudflared or switch tunnelMode to 'none'.");
   }
-  stopTunnel();
+  stopTunnel(confDir);
   const target = `http://${listenHost}:${listenPort}`;
   return await new Promise<string>((resolve, reject) => {
     const proc = spawn(cfBin, ["tunnel", "--no-autoupdate", "--url", target], {
@@ -151,6 +151,7 @@ async function startCloudflaredTunnel(listenHost: string, listenPort: number): P
       stdio: ["ignore", "pipe", "pipe"],
     });
     tunnelProc = proc;
+    writePidFile(confDir, "tunnel", proc.pid);
     let settled = false;
     let collected = "";
     const timer = setTimeout(() => {
@@ -188,7 +189,39 @@ async function startCloudflaredTunnel(listenHost: string, listenPort: number): P
   });
 }
 
-function stopTunnel(): void {
+function pidFile(confDir: string, name: "server" | "tunnel"): string {
+  return path.join(confDir, `${name}.pid`);
+}
+
+function writePidFile(confDir: string, name: "server" | "tunnel", pid: number | undefined): void {
+  if (!pid) return;
+  try {
+    fs.mkdirSync(confDir, { recursive: true });
+    fs.writeFileSync(pidFile(confDir, name), `${pid}\n`, "utf8");
+  } catch {
+    // ignore
+  }
+}
+
+function killPidFile(confDir: string, name: "server" | "tunnel"): void {
+  const f = pidFile(confDir, name);
+  try {
+    const raw = fs.readFileSync(f, "utf8").trim();
+    const pid = Number(raw);
+    if (Number.isInteger(pid) && pid > 1) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {
+        // already exited
+      }
+    }
+    fs.unlinkSync(f);
+  } catch {
+    // not found
+  }
+}
+
+function stopTunnel(confDir?: string): void {
   if (tunnelProc) {
     try {
       tunnelProc.kill("SIGTERM");
@@ -197,11 +230,12 @@ function stopTunnel(): void {
     }
     tunnelProc = null;
   }
+  killPidFile(confDir || lastKnownConfig.confDir || defaultConfDir(), "tunnel");
   activeTunnelUrl = null;
   activeTunnelMode = "none";
 }
 
-function stopServerProc(): void {
+function stopServerProc(confDir?: string): void {
   if (serverProc) {
     try {
       serverProc.kill("SIGTERM");
@@ -210,6 +244,7 @@ function stopServerProc(): void {
     }
     serverProc = null;
   }
+  killPidFile(confDir || lastKnownConfig.confDir || defaultConfDir(), "server");
 }
 
 async function readStatus(opts: {
@@ -296,12 +331,13 @@ async function startGateway(input: GatewayConfigInput): Promise<HostGatewayStatu
   const listenPort = input.listenPort || DEFAULT_LISTEN_PORT;
   const confDir = input.confDir || defaultConfDir();
 
-  stopServerProc();
-  stopTunnel();
+  stopServerProc(confDir);
+  stopTunnel(confDir);
+  await new Promise((r) => setTimeout(r, 350));
 
   let publicHost = input.publicHost.trim();
   if (input.tunnelMode === "cloudflared") {
-    const tunnelUrl = await startCloudflaredTunnel(listenHost, listenPort);
+    const tunnelUrl = await startCloudflaredTunnel(listenHost, listenPort, confDir);
     if (!publicHost) {
       publicHost = tunnelUrl;
     }
@@ -354,6 +390,7 @@ async function startGateway(input: GatewayConfigInput): Promise<HostGatewayStatu
     stdio: ["ignore", "pipe", "pipe"],
   });
   serverProc = proc;
+  writePidFile(confDir, "server", proc.pid);
   let stderrTail = "";
   proc.stderr?.on("data", (d: Buffer) => {
     stderrTail = (stderrTail + d.toString("utf8")).slice(-2000);
@@ -369,29 +406,29 @@ async function startGateway(input: GatewayConfigInput): Promise<HostGatewayStatu
 
   lastKnownConfig = { listenHost, listenPort, confDir, publicHost };
 
-  // Poll /healthz up to 10s
+  // Poll /healthz up to 10s AND ensure our newly spawned proc stays alive
   const deadline = Date.now() + 10_000;
   let healthy = false;
   while (Date.now() < deadline) {
+    if (proc.exitCode !== null) break;
     try {
       const r = await fetch(`http://${listenHost}:${listenPort}/healthz`, {
         signal: AbortSignal.timeout(1000),
       });
-      if (r.ok) {
+      if (r.ok && proc.exitCode === null) {
         healthy = true;
         break;
       }
     } catch {
       // retry
     }
-    if (proc.exitCode !== null) break;
     await new Promise((r) => setTimeout(r, 200));
   }
 
-  if (!healthy) {
+  if (!healthy || proc.exitCode !== null) {
     lastError = `Server did not become healthy on ${listenHost}:${listenPort}: ${stderrTail.slice(-300)}`;
-    stopServerProc();
-    stopTunnel();
+    stopServerProc(confDir);
+    stopTunnel(confDir);
     throw new Error(lastError);
   }
 
@@ -410,9 +447,9 @@ export default experimental_defineHostEntry({
     status: async (input) => readStatus(input),
     start: async (input) => startGateway(input),
     stop: async (input) => {
-      stopServerProc();
-      stopTunnel();
-      await new Promise((r) => setTimeout(r, 250));
+      stopServerProc(input.confDir);
+      stopTunnel(input.confDir);
+      await new Promise((r) => setTimeout(r, 300));
       return readStatus(input);
     },
     buildRust: async ({ pluginRoot }) => {
