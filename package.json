@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-gemini-commander",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Rust OAuth 2.1 + Desktop Commander MCP gateway plugin for BB — connect Google Gemini Custom Apps to any BB machine.",
   "license": "MIT",
   "type": "module",

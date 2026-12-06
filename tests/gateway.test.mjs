@@ -25,7 +25,7 @@ test("skills/gemini-commander/SKILL.md exists with valid frontmatter", () => {
     new URL("../skills/gemini-commander/SKILL.md", import.meta.url),
     "utf8",
   );
-  assert.ok(skill.startsWith("---\n"));
+  assert.match(skill, /^---\r?\n/);
   assert.match(skill, /name:\s*gemini-commander/);
 });
 
