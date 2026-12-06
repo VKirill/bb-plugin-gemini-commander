@@ -1,0 +1,4 @@
+{
+  "kind": "bb-plugin",
+  "targets": ["linux", "macos", "windows"]
+}
