@@ -189,6 +189,42 @@ async function startCloudflaredTunnel(listenHost: string, listenPort: number, co
   });
 }
 
+async function startTailscaleFunnel(listenPort: number): Promise<string> {
+  const tsBin = findExecutable(
+    [process.platform === "win32" ? "tailscale.exe" : "tailscale", "Tailscale"],
+    ["/Applications/Tailscale.app/Contents/MacOS"],
+  );
+  if (!tsBin) {
+    throw new Error("tailscale CLI was not found on PATH. Install Tailscale or switch tunnelMode.");
+  }
+  const env = { ...process.env, PATH: buildEnvPath() };
+  let dnsName = "";
+  try {
+    const { stdout } = await execFileAsync(tsBin, ["status", "--self", "--json"], { timeout: 8000, env });
+    const parsed = JSON.parse(stdout) as { Self?: { DNSName?: string }; BackendState?: string };
+    if (parsed.BackendState && parsed.BackendState !== "Running") {
+      throw new Error(`Tailscale is not running (state: ${parsed.BackendState}). Run 'tailscale up' first.`);
+    }
+    dnsName = (parsed.Self?.DNSName ?? "").replace(/\.$/, "");
+  } catch (err: any) {
+    throw new Error(`Failed to query Tailscale status: ${err?.message || err}`);
+  }
+  if (!dnsName) {
+    throw new Error("Could not determine Tailscale MagicDNS name from 'tailscale status --self --json'.");
+  }
+  try {
+    await execFileAsync(tsBin, ["funnel", "--bg", String(listenPort)], { timeout: 15_000, env });
+  } catch (err: any) {
+    throw new Error(
+      `Failed to enable Tailscale Funnel on port ${listenPort}: ${err?.stderr?.trim() || err?.message || err}`,
+    );
+  }
+  const url = `https://${dnsName}`;
+  activeTunnelUrl = url;
+  activeTunnelMode = "tailscale";
+  return url;
+}
+
 function pidFile(confDir: string, name: "server" | "tunnel"): string {
   return path.join(confDir, `${name}.pid`);
 }
@@ -261,7 +297,10 @@ async function readStatus(opts: {
   const binVersion = bin ? await probeBinaryVersion(bin) : null;
   const cargoBin = findExecutable([process.platform === "win32" ? "cargo.exe" : "cargo"]);
   const cfBin = findExecutable([process.platform === "win32" ? "cloudflared.exe" : "cloudflared"]);
-  const tsBin = findExecutable([process.platform === "win32" ? "tailscale.exe" : "tailscale"]);
+  const tsBin = findExecutable(
+    [process.platform === "win32" ? "tailscale.exe" : "tailscale", "Tailscale"],
+    ["/Applications/Tailscale.app/Contents/MacOS"],
+  );
 
   const baseLocal = `http://${listenHost}:${listenPort}`;
   const master = readMasterBearer(confDir);
@@ -281,11 +320,18 @@ async function readStatus(opts: {
     }
   }
 
+  const effectiveMode = opts.tunnelMode ?? activeTunnelMode;
   const effectivePublicHost = activeTunnelUrl || opts.publicHost || lastKnownConfig.publicHost;
   const publicUrl =
     typeof live?.public_url === "string"
       ? live.public_url
       : normalizePublicUrl(effectivePublicHost, listenHost, listenPort);
+  const effectiveTunnelUrl =
+    activeTunnelUrl || (effectiveMode === "tailscale" && publicUrl.startsWith("https://") ? publicUrl.replace(/\/mcp$/, "") : null);
+  const tunnelRunning =
+    effectiveMode === "tailscale"
+      ? Boolean(effectiveTunnelUrl && running)
+      : tunnelProc !== null && !tunnelProc.killed;
 
   return {
     platform: process.platform,
@@ -300,9 +346,9 @@ async function readStatus(opts: {
     pid: serverProc?.pid ?? null,
     listenUrl: `${baseLocal}/mcp`,
     publicUrl,
-    tunnelMode: opts.tunnelMode ?? activeTunnelMode,
-    tunnelUrl: activeTunnelUrl,
-    tunnelRunning: tunnelProc !== null && !tunnelProc.killed,
+    tunnelMode: effectiveMode,
+    tunnelUrl: effectiveTunnelUrl,
+    tunnelRunning,
     uptimeSecs: typeof live?.uptime_secs === "number" ? live.uptime_secs : null,
     clientsCount: typeof live?.clients_count === "number" ? live.clients_count : 0,
     activeAccessTokens: typeof live?.active_access_tokens === "number" ? live.active_access_tokens : 0,
@@ -342,7 +388,10 @@ async function startGateway(input: GatewayConfigInput): Promise<HostGatewayStatu
       publicHost = tunnelUrl;
     }
   } else if (input.tunnelMode === "tailscale") {
-    activeTunnelMode = "tailscale";
+    const tsUrl = await startTailscaleFunnel(listenPort);
+    if (!publicHost) {
+      publicHost = tsUrl;
+    }
   }
 
   if (!publicHost) {
@@ -471,10 +520,12 @@ export default experimental_defineHostEntry({
         const destDir = path.join(HOME, ".local", "bin");
         fs.mkdirSync(destDir, { recursive: true });
         const dest = path.join(destDir, BIN_NAME);
-        fs.copyFileSync(built, dest);
+        const tmp = `${dest}.tmp.${process.pid}`;
+        fs.copyFileSync(built, tmp);
         if (process.platform !== "win32") {
-          fs.chmodSync(dest, 0o755);
+          fs.chmodSync(tmp, 0o755);
         }
+        fs.renameSync(tmp, dest);
         return {
           ok: true,
           binaryPath: dest,

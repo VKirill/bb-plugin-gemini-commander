@@ -1,6 +1,6 @@
 [package]
 name = "bb-gemini-mcp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "High-speed Rust OAuth 2.1 + Desktop Commander Streamable HTTP MCP gateway for BB & Google Gemini Custom Apps"
 license = "MIT"

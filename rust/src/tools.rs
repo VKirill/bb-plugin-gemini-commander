@@ -371,6 +371,70 @@ impl ToolEngine {
             ),
         ];
 
+        // Native BB Hub integration tools (instructions, skills, projects, threads)
+        tools.push(tool_def(
+            "bb_get_instructions",
+            "Read the owner's global BB & machine instructions (~/AGENTS.md, ~/.bb/AGENTS.md), optional project AGENTS.md, and current `bb status`. Call this before creating or modifying projects.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional project path inside allowed workspace to also load its AGENTS.md / CLAUDE.md" },
+                    "include_tools_inventory": { "type": "boolean", "description": "Also include ~/.agents/tools-inventory.md summary (default false)" }
+                }
+            }),
+        ));
+        tools.push(tool_def(
+            "bb_skills_list",
+            "List or search skills available on the BB Hub (user skills, plugin skills, and provider skills) via `bb skill list`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Optional case-insensitive filter across skill name and description" },
+                    "scope": { "type": "string", "description": "Optional scope filter: bb-user, plugin, provider-user" },
+                    "limit": { "type": "integer", "description": "Maximum results to return (default 40, max 200)" }
+                }
+            }),
+        ));
+        tools.push(tool_def(
+            "bb_skill_read",
+            "Read a skill's SKILL.md (or supporting reference file) directly from the BB Hub by skill name or skill ID.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "skill": { "type": "string", "description": "Skill name (e.g. 'kill-ai-slop', 'frontend-design') or skill_<hash> ID" },
+                    "path": { "type": "string", "description": "Relative file inside the skill directory (default 'SKILL.md')" },
+                    "list_files": { "type": "boolean", "description": "If true, list files in the skill instead of reading a file" }
+                },
+                "required": ["skill"]
+            }),
+        ));
+        tools.push(tool_def(
+            "bb_projects_list",
+            "List BB projects and their configured machine workspaces from the BB Hub.",
+            json!({ "type": "object", "properties": {} }),
+        ));
+        tools.push(tool_def(
+            "bb_threads",
+            "Inspect, message, or spawn BB threads on the BB Hub via `bb thread`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "show", "output", "spawn", "tell"],
+                        "description": "Operation: list recent threads, show thread details, read thread output, spawn a new thread, or tell an existing thread"
+                    },
+                    "project": { "type": "string", "description": "Project ID (e.g. proj_personal) for list or spawn" },
+                    "thread_id": { "type": "string", "description": "Thread ID (e.g. thr_...) for show, output, or tell" },
+                    "title": { "type": "string", "description": "Short thread title (for action='spawn')" },
+                    "prompt": { "type": "string", "description": "Initial prompt (for action='spawn') or follow-up message (for action='tell')" },
+                    "environment": { "type": "string", "description": "Optional environment ID for action='spawn'" },
+                    "limit": { "type": "integer", "description": "Max threads for action='list' (default 15)" }
+                },
+                "required": ["action"]
+            }),
+        ));
+
         if self.config.mcphub_url.is_some() {
             tools.push(tool_def(
                 "mcphub_search",
@@ -439,6 +503,11 @@ impl ToolEngine {
             "kill_process" => self.tool_kill_process(args).await,
             "get_config" => self.tool_get_config(),
             "get_system_info" => self.tool_get_system_info().await,
+            "bb_get_instructions" => self.tool_bb_get_instructions(args).await,
+            "bb_skills_list" => self.tool_bb_skills_list(args).await,
+            "bb_skill_read" => self.tool_bb_skill_read(args).await,
+            "bb_projects_list" => self.tool_bb_projects_list().await,
+            "bb_threads" => self.tool_bb_threads(args).await,
             "mcphub_search" => self.tool_mcphub_search(args).await,
             "mcphub_call" => self.tool_mcphub_call(args).await,
             _ => Err(format!("Unknown tool: {name}")),
@@ -1107,6 +1176,352 @@ impl ToolEngine {
         };
         Ok((parsed, new_sid))
     }
+
+    async fn run_bb_cli(&self, args: &[&str], timeout_secs: u64) -> Result<String, String> {
+        let mut cmd = Command::new(find_bb_binary());
+        cmd.args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+            .await
+            .map_err(|_| format!("bb {} timed out after {timeout_secs}s", args.join(" ")))?
+            .map_err(|e| format!("failed to run bb CLI: {e}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        if !output.status.success() {
+            return Err(format!(
+                "bb {} exited with {}: {}{}",
+                args.join(" "),
+                output.status,
+                stderr.trim(),
+                if stdout.trim().is_empty() { String::new() } else { format!("\n{}", stdout.trim()) }
+            ));
+        }
+        Ok(stdout)
+    }
+
+    async fn tool_bb_get_instructions(&self, args: &Value) -> Result<String, String> {
+        let mut sections: Vec<String> = Vec::new();
+        let home = expand_tilde("~");
+
+        // 1. Canonical global instructions (~/AGENTS.md, ~/.bb/AGENTS.md)
+        let mut seen_canon: Vec<PathBuf> = Vec::new();
+        for candidate in [home.join("AGENTS.md"), home.join(".bb").join("AGENTS.md")] {
+            if candidate.exists() {
+                let canon = std::fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+                if !seen_canon.contains(&canon) {
+                    if let Ok(content) = std::fs::read_to_string(&candidate) {
+                        seen_canon.push(canon);
+                        sections.push(format!("# Global Instructions: {}\n\n{}", candidate.display(), content.trim()));
+                    }
+                }
+            }
+        }
+
+        // 2. Optional project-level AGENTS.md / CLAUDE.md inside allowed workspace
+        if let Some(raw_path) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+            let resolved = self.resolve_allowed_path(raw_path, true)?;
+            let dir = if resolved.is_file() {
+                resolved.parent().unwrap_or(&resolved).to_path_buf()
+            } else {
+                resolved
+            };
+            for fname in ["AGENTS.md", "CLAUDE.md"] {
+                let p = dir.join(fname);
+                if p.exists() {
+                    if let Ok(content) = std::fs::read_to_string(&p) {
+                        sections.push(format!("# Project Instructions: {}\n\n{}", p.display(), content.trim()));
+                    }
+                }
+            }
+        }
+
+        // 3. Optional tools inventory
+        if args.get("include_tools_inventory").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let inv = home.join(".agents").join("tools-inventory.md");
+            if let Ok(content) = std::fs::read_to_string(&inv) {
+                sections.push(format!("# Tools Inventory: {}\n\n{}", inv.display(), content.trim()));
+            }
+        }
+
+        // 4. Live BB CLI status (non-fatal if bb is unavailable)
+        if let Ok(status_out) = self.run_bb_cli(&["status", "--json"], 10).await {
+            sections.push(format!("# Live BB Status\n\n{}", status_out.trim()));
+        }
+
+        if sections.is_empty() {
+            Ok("No global or project AGENTS.md instruction files found on this host.".to_string())
+        } else {
+            Ok(sections.join("\n\n---\n\n"))
+        }
+    }
+
+    async fn load_bb_skills_raw(&self) -> Result<Vec<Value>, String> {
+        if let Ok(raw) = self.run_bb_cli(&["skill", "list", "--json"], 15).await {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                if let Some(arr) = parsed.get("skills").and_then(|v| v.as_array()) {
+                    return Ok(arr.clone());
+                }
+            }
+        }
+        // Fallback: scan ~/.bb/skills directly if bb CLI is unavailable
+        let home = expand_tilde("~");
+        let skills_root = home.join(".bb").join("skills");
+        let mut list = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&skills_root) {
+            for entry in entries.flatten() {
+                let skill_md = entry.path().join("SKILL.md");
+                if skill_md.exists() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let desc = std::fs::read_to_string(&skill_md)
+                        .ok()
+                        .and_then(|s| {
+                            s.lines()
+                                .find(|l| l.trim_start().starts_with("description:"))
+                                .map(|l| l.trim_start().trim_start_matches("description:").trim().trim_matches('"').to_string())
+                        })
+                        .unwrap_or_default();
+                    list.push(json!({
+                        "id": name,
+                        "name": name,
+                        "scope": "bb-user",
+                        "provider": "bb",
+                        "description": desc,
+                        "filePath": skill_md.display().to_string()
+                    }));
+                }
+            }
+        }
+        Ok(list)
+    }
+
+    async fn tool_bb_skills_list(&self, args: &Value) -> Result<String, String> {
+        let skills = self.load_bb_skills_raw().await?;
+        let query = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let scope_filter = args
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(40).clamp(1, 200) as usize;
+
+        let filtered: Vec<Value> = skills
+            .iter()
+            .filter(|s| {
+                if !scope_filter.is_empty() {
+                    let sc = s.get("scope").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                    if sc != scope_filter {
+                        return false;
+                    }
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                let desc = s.get("description").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                name.contains(&query) || desc.contains(&query)
+            })
+            .take(limit)
+            .map(|s| {
+                json!({
+                    "id": s.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                    "name": s.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    "scope": s.get("scope").and_then(|v| v.as_str()).unwrap_or(""),
+                    "provider": s.get("provider").and_then(|v| v.as_str()).unwrap_or(""),
+                    "description": s.get("description").and_then(|v| v.as_str()).unwrap_or("")
+                })
+            })
+            .collect();
+
+        Ok(serde_json::to_string_pretty(&json!({
+            "total_available": skills.len(),
+            "returned": filtered.len(),
+            "skills": filtered
+        }))
+        .unwrap_or_default())
+    }
+
+    async fn tool_bb_skill_read(&self, args: &Value) -> Result<String, String> {
+        let query = req_str(args, "skill")?.trim();
+        let rel_path = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("SKILL.md");
+        let list_files = args.get("list_files").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        if rel_path.contains("..") || Path::new(rel_path).is_absolute() {
+            return Err("Skill path must be a relative path inside the skill folder".to_string());
+        }
+
+        // Resolve name -> canonical skill ID via BB Hub catalog
+        let skills = self.load_bb_skills_raw().await?;
+        let matched = skills
+            .iter()
+            .find(|s| {
+                s.get("id").and_then(|v| v.as_str()) == Some(query)
+                    || s.get("name")
+                        .and_then(|v| v.as_str())
+                        .map(|n| n.eq_ignore_ascii_case(query))
+                        .unwrap_or(false)
+            })
+            .ok_or_else(|| format!("Skill '{query}' not found on BB Hub. Call bb_skills_list to search available skills."))?;
+
+        let skill_id = matched.get("id").and_then(|v| v.as_str()).unwrap_or(query);
+        let skill_name = matched.get("name").and_then(|v| v.as_str()).unwrap_or(query);
+        let scope = matched.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+
+        if list_files {
+            let out = self.run_bb_cli(&["skill", "files", skill_id], 15).await?;
+            return Ok(format!("# Skill files: {skill_name} ({skill_id}, scope={scope})\n\n{}", out.trim()));
+        }
+
+        if let Ok(out) = self.run_bb_cli(&["skill", "show", skill_id, "--path", rel_path], 15).await {
+            return Ok(format!("# BB Hub Skill: {skill_name} ({scope}) — {rel_path}\n\n{}", out.trim()));
+        }
+
+        // Fallback to reading matched filePath directly if bb skill show failed
+        if let Some(fp) = matched.get("filePath").and_then(|v| v.as_str()) {
+            let base = Path::new(fp).parent().unwrap_or_else(|| Path::new(fp));
+            let target = if rel_path == "SKILL.md" { PathBuf::from(fp) } else { base.join(rel_path) };
+            let content = std::fs::read_to_string(&target)
+                .map_err(|e| format!("Failed to read skill file {}: {e}", target.display()))?;
+            return Ok(format!("# BB Hub Skill: {skill_name} ({scope}) — {rel_path}\n\n{}", content.trim()));
+        }
+
+        Err(format!("Unable to read skill '{skill_name}' ({skill_id})"))
+    }
+
+    async fn tool_bb_projects_list(&self) -> Result<String, String> {
+        let raw = self.run_bb_cli(&["project", "list", "--json"], 15).await?;
+        let parsed: Value = serde_json::from_str(&raw).map_err(|e| format!("parse bb project list: {e}"))?;
+        let compact: Vec<Value> = parsed
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| {
+                let default_src = p
+                    .get("sources")
+                    .and_then(|s| s.as_array())
+                    .and_then(|arr| arr.iter().find(|x| x.get("isDefault").and_then(|b| b.as_bool()).unwrap_or(false)).or_else(|| arr.first()));
+                json!({
+                    "id": p.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                    "name": p.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    "kind": p.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
+                    "path": default_src.and_then(|s| s.get("path")).and_then(|v| v.as_str()).unwrap_or(""),
+                    "hostId": default_src.and_then(|s| s.get("hostId")).and_then(|v| v.as_str()).unwrap_or("")
+                })
+            })
+            .collect();
+        Ok(serde_json::to_string_pretty(&json!({ "projects": compact })).unwrap_or_default())
+    }
+
+    async fn tool_bb_threads(&self, args: &Value) -> Result<String, String> {
+        let action = req_str(args, "action")?;
+        match action {
+            "list" => {
+                let mut cli_args: Vec<String> = vec!["thread".into(), "list".into(), "--json".into()];
+                if let Some(proj) = args.get("project").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                    cli_args.push("--project".into());
+                    cli_args.push(proj.trim().into());
+                }
+                let refs: Vec<&str> = cli_args.iter().map(|s| s.as_str()).collect();
+                let raw = self.run_bb_cli(&refs, 15).await?;
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(15).clamp(1, 50) as usize;
+                if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+                    let arr = parsed
+                        .as_array()
+                        .or_else(|| parsed.get("threads").and_then(|v| v.as_array()))
+                        .cloned()
+                        .unwrap_or_default();
+                    let compact: Vec<Value> = arr
+                        .into_iter()
+                        .take(limit)
+                        .map(|t| {
+                            json!({
+                                "id": t.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                                "title": t.get("title").and_then(|v| v.as_str()).unwrap_or(""),
+                                "status": t.get("status").and_then(|v| v.as_str()).unwrap_or(""),
+                                "projectId": t.get("projectId").and_then(|v| v.as_str()).unwrap_or("")
+                            })
+                        })
+                        .collect();
+                    return Ok(serde_json::to_string_pretty(&json!({ "threads": compact })).unwrap_or_default());
+                }
+                Ok(raw)
+            }
+            "show" => {
+                let tid = req_str(args, "thread_id")?;
+                self.run_bb_cli(&["thread", "show", tid, "--json"], 15).await
+            }
+            "output" => {
+                let tid = req_str(args, "thread_id")?;
+                self.run_bb_cli(&["thread", "output", tid], 15).await
+            }
+            "spawn" => {
+                let title = req_str(args, "title")?;
+                let prompt = req_str(args, "prompt")?;
+                let project = args
+                    .get("project")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("proj_personal");
+                let mut cli_args: Vec<String> = vec![
+                    "thread".into(),
+                    "spawn".into(),
+                    "--project".into(),
+                    project.into(),
+                    "--title".into(),
+                    title.into(),
+                    "--prompt".into(),
+                    prompt.into(),
+                    "--json".into(),
+                ];
+                if let Some(env_id) = args.get("environment").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                    cli_args.push("--environment".into());
+                    cli_args.push(env_id.trim().into());
+                }
+                let refs: Vec<&str> = cli_args.iter().map(|s| s.as_str()).collect();
+                self.run_bb_cli(&refs, 30).await
+            }
+            "tell" => {
+                let tid = req_str(args, "thread_id")?;
+                let prompt = req_str(args, "prompt")?;
+                self.run_bb_cli(&["thread", "tell", tid, prompt], 20).await
+            }
+            other => Err(format!("Unsupported bb_threads action '{other}'. Use list|show|output|spawn|tell.")),
+        }
+    }
+}
+
+fn find_bb_binary() -> PathBuf {
+    if let Ok(explicit) = std::env::var("BB_CLI") {
+        let p = PathBuf::from(explicit);
+        if p.exists() {
+            return p;
+        }
+    }
+    let home = expand_tilde("~");
+    let bin_name = if cfg!(windows) { "bb.exe" } else { "bb" };
+    for dir in [
+        home.join(".local").join("bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ] {
+        let p = dir.join(bin_name);
+        if p.exists() {
+            return p;
+        }
+    }
+    PathBuf::from(bin_name)
 }
 
 fn tool_def(name: &str, description: &str, input_schema: Value) -> Value {

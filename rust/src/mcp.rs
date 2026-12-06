@@ -101,7 +101,7 @@ async fn handle_jsonrpc(state: &AppState, headers: &HeaderMap, body: &[u8]) -> R
                         "name": "bb-gemini-commander",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": "High-speed Rust Desktop Commander & BB MCP gateway. Use file and terminal tools to inspect, edit, search, and run commands inside the allowed workspace."
+                    "instructions": "BB Gemini Commander: high-speed Rust Desktop Commander & BB Hub MCP gateway. Before creating or editing projects, call `bb_get_instructions` to load global BB & workspace rules and call `bb_skills_list` / `bb_skill_read` to pull relevant skills from the BB Hub. Use `bb_projects_list` and `bb_threads` to inspect or spawn BB threads, and `mcphub_search` / `mcphub_call` for external services."
                 }
             })
         }
