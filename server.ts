@@ -263,7 +263,7 @@ export default async function plugin(bb: BbPluginApi) {
           summary: "Automatically connect Gemini Commander MCP to all signed-in Google accounts in ego-browser",
           options: {
             host: { type: "string", description: "Target BB host ID" },
-            "always-allow": { type: "boolean", description: "Set all 27 tools to Always allow (default true)" },
+            "skip-always-allow": { type: "boolean", description: "Leave default per-tool ask permissions instead of Always allow" },
             emails: { type: "string", description: "Optional comma-separated email filter" },
             json: { type: "boolean", description: "Emit machine-readable JSON" },
           },
@@ -273,7 +273,7 @@ export default async function plugin(bb: BbPluginApi) {
               : undefined;
             const report = await service.connectAccounts({
               hostId: input.options.host,
-              alwaysAllow: input.options["always-allow"] ?? true,
+              alwaysAllow: !input.options["skip-always-allow"],
               onlyEmails,
             });
             if (input.options.json) {

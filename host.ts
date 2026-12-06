@@ -696,14 +696,23 @@ export default experimental_defineHostEntry({
         });
         proc.on("close", () => {
           clearTimeout(timer);
-          const lines = stdout
-            .split(/\r?\n/)
-            .map((l) => l.trim())
-            .filter((l) => l.startsWith("{") && l.endsWith("}"));
-          const lastJson = lines[lines.length - 1];
-          if (lastJson) {
+          const clean = stdout.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "");
+          const marker = "__GC_RESULT_JSON__";
+          const markerIdx = clean.lastIndexOf(marker);
+          if (markerIdx !== -1) {
+            const candidate = clean.slice(markerIdx + marker.length).trim().split(/\r?\n/)[0]?.trim() ?? "";
             try {
-              const parsed = JSON.parse(lastJson) as ConnectAccountsReport;
+              const parsed = JSON.parse(candidate) as ConnectAccountsReport;
+              resolve(parsed);
+              return;
+            } catch {
+              // fall through
+            }
+          }
+          const jsonMatch = clean.match(/\{\"ok\":(?:true|false),\"mcpUrl\":[\s\S]*\"accounts\":\[[\s\S]*\]\}/);
+          if (jsonMatch) {
+            try {
+              const parsed = JSON.parse(jsonMatch[0]) as ConnectAccountsReport;
               resolve(parsed);
               return;
             } catch {

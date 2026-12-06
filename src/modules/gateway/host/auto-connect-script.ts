@@ -313,5 +313,5 @@ try {
 }
 
 const ok = accounts.length > 0 && accounts.every((a) => a.status !== "error");
-console.log(JSON.stringify({ ok, mcpUrl: MCP_URL, checkedAt: new Date().toISOString(), accounts }));
+console.log("__GC_RESULT_JSON__" + JSON.stringify({ ok, mcpUrl: MCP_URL, checkedAt: new Date().toISOString(), accounts }));
 `;
